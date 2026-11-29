@@ -213,6 +213,39 @@ return function optifun(X) {var DB=X.DB,DA=X.DA,BC=X.BC,BA=X.BA;switch (DB[0]) {
 
 一个副产品是生成源码小了约 12%（587 KB → 516 KB），`new Function` 的解析开销也跟着降。
 
+### 阶段 3c：常用积木的域函数实现（`patch_df.js`）
+
+阶段 3 优化的是「解释器怎么调积木」，这一层优化「积木本身怎么实现」。
+
+**先踩清一个坑**：bundle 里有**三套**同名域函数实现。
+
+| 位置 | 签名 | 用途 |
+|---|---|---|
+| `@557k` | `function(t)` | 编辑器 / 预览的 facade 版 |
+| `@580k` | `function(t,e,n)` | **provider（移动端那套，运行时真正注册的）** |
+| `@1649k` | `function(t,e,n,i)` | 主 `domain_function` 表 |
+
+`Registry.register()` 里 `domain_function_list[u] = l` 是**无条件覆盖**，所以后注册的同名项会顶掉先注册的实现，但 index 不变。播放器里生效的是 provider 那套。
+
+判断方法：`list[i].length` 保留 bind 前的元数——**len=3 才是真正在跑的**。实测 `math_arithmetic`、`get_time`、`change_variable`、全部 `lists_*` 都是 len=3；`text_*`、`logic_*`、`math_round/trig/single/number_property` 是 len=4（主表）。
+
+**改了四项**（全部做过逐项对拍，约 30 万组随机/边界输入含异常路径）：
+
+| 积木 | 改法 | 页面内实测 |
+|---|---|---|
+| `math_arithmetic` | 整数加/减/乘走原生，其余回落 `f` | 16.33 → 9.33 ns（**−43%**） |
+| `lists_replace` | 合法下标内 `o[r]=v` 替代 `splice(r,1,v)` | 76.33 → 42.67 ns（**−44%**） |
+| `text_join` | 前 4 个 `ADD` 直取，免逐次拼 `"ADD"+o` | 313 → 135 ns（**−57%**） |
+| `change_variable` | 整数走原生加/减，其余回落 `f` | 116.67 → 109 ns（−7%，被门面调用淹没） |
+
+整数分支必须保留 `f` 的回落：`f` 里那层 `Math.round(x*1e12)/1e12` 是浮点长尾收敛，绕过去就会漏出 `0.30000000000000004`。整数结果本身不会长尾，所以走原生是安全的。
+
+**试过但放弃了**：把 `m[t.OP](t)` / `p[t.OP](t)` 这类小表派发改成 `switch`。node 微基准（轮转多个 OP）显示 −20%~−57%，但**真实作品里同一调用点的 OP 是常量**，V8 早把单态调用内联了；页面内实测 `logic_compare` 反而 +23%。判断依据要按「固定 OP」测，别按轮转测。
+
+> 页面内微基准的噪声基线很大：未改动的对照项在不同轮次能差 ±25%。只有 ≥40% 的变化可信（同一项重复两轮方向一致）。
+
+对拍脚本 `_tmp/df_equiv2.js`：从 `.df_orig` 取原实现、当前 bundle 取新实现，同一套桩 + 随机输入（含 `NaN` / `±Infinity` / `2^31` / 字符串 / 非数组）逐项比较返回值、抛错和数组终态。
+
 ---
 
 ## 阶段 4：在线作品
@@ -360,6 +393,7 @@ tools/
   build_portable.js  生成绿色版 dist/Kitten4播放器/
   patch_num.js       数值层改全原生，restore 可还原
   patch_rt.js        解释器热路径 8 处
+  patch_df.js        常用积木域函数 4 项（整数快路径 / 下标赋值 / 免拼属性名）
   patch_decimal.js   decimal 分派实验（count / stat / native / hybrid / int）
   bench.js           CPU 采样剖面 + 帧率
   probe.js           CDP 调试（执行 / 注入 / 截图 / 控制台捕获）
@@ -404,6 +438,9 @@ _bench/              profile / 截图 / 基准产物
 - **截图要等 10~15 秒**，首帧加载图片资源慢，6 秒时可能还停在「正在加载图片资源(0/174)」
 - 文件被占用时先 `taskkill //IM "Kitten4播放器.exe" //F`
 - `lists_get_value` 的下标是 1-based，传 0 会抛 `lists_get_value_bad_index`（jelly car 就栽在这，属于作品自身问题）
+- **改域函数前先看 `list[i].length`**：同名实现有三套，播放器跑的是 3 参数那套（provider）。改主表（4 参数）等于改死代码，页面里一点变化都不会有
+- **`patch_df.js` 必须在 `patch_num.js` / `patch_rt.js` 之后 apply**：`.df_orig` 存的是 apply 前状态，`restore` 会把它整个盖回去
+- **`patch_num.js` 没有 `status` 命令**，任何非 `restore` 的参数都会从 `.num_orig` 重建整个 bundle——会把 `patch_rt` / `patch_df` 的改动一起冲掉。查状态就 `node tools/patch_df.js` / `node tools/patch_rt.js`，别对 `patch_num.js` 传参数。被冲掉后按 `rt apply` → `df apply` 顺序补回即可（两个脚本都幂等）
 
 ---
 

@@ -336,6 +336,81 @@ CSS 像素整体变小、布局重新排版，跟浏览器 Ctrl+- 的表现一�
 
 ---
 
+## 阶段 6f：以本地作品替换云端（`src/editor/cloudswap.js` → `build/k4p-cloudswap.js`）
+
+痛点：作品「另存为」本地 `.bcm4` 之后，再打开就是**另一个项目**（`work_id` 被清空），
+改完没法写回原来的云端作品，只能另外发一个新作品。
+
+做法：在顶栏「保存」旁边加一个**以本地作品替换**，把当前云端作品的内容换成本地文件的内容，
+但**保留 `work_id`**；之后按原来的「保存 / 更新」就把本地内容写回同一个云端作品。
+
+### 为什么能这么简单
+
+官方「打开本地作品」走 `project_load/load_bcm_by_file`，进 saga 第一句就是
+`Object(h.b)()`（`1vbn` 的 reset：清 `project_id`、`work_name`、预览、发布状态）——
+所以打开本地文件就变成新项目了。
+
+而 `project_load/load_bcm_json` 这条 action 的 payload 支持 `retain_bcm_info`：
+
+```js
+if (!t.retain_bcm_info) Object(h.b)();     // 只有不 retain 才清作品信息
+```
+
+于是整件事就是一次 dispatch：
+
+```js
+store.dispatch({
+  type: 'project_load/load_bcm_json',
+  payload: { bcm_json: json, retain_bcm_info: true },
+});
+```
+
+后续换文档、重建 theatre/工作区全走官方 saga，不碰保存链路，也不用自己拼上传请求。
+保存那边（`POST <creation_api>/kitten/r2/work`）本来就读
+`get_state().project_state.work_id`，`work_id` 留着就自动覆盖同一个作品。
+
+### 实现要点
+
+| 环节 | 做法 |
+|---|---|
+| 找 store | 从 `#root._reactRootContainer._internalRoot` 遍历 React fiber，找 memoizedProps 里带 `dispatch`+`getState` 的对象（页面没有暴露 store，但 `nodeIntegration` 开着，`window.require('fs')` 能直接读文件） |
+| 按钮 | 按顶栏叶子节点文本找「保存」，取它的 `btn-wrap` 外层，插一个同高同圆角的灰底按钮；每 300ms~1.2s 检查一次，被 React 重渲染带走就补回来 |
+| 选文件 | 自己建一个 `input[type=file]`（`id=k4p-swap-input`，`accept=.bcm4,.bcm`），`change` 后优先用 `fs.readFileSync(file.path)`，拿不到 path 再退 `FileReader` |
+| 确认 | 自建弹层，不用 `window.confirm`（会阻塞渲染线程，CDP 里也不好点） |
+| 完成提示 | 复用底部 toast，提示「已载入 xxx，点保存或更新写回云端作品」 |
+
+### 实测（作品号 337262351，`examples/新的作品.bcm4` 的副本，角色改名为 `SWAP角色`）
+
+| 步骤 | 结果 |
+|---|---|
+| 打开云端作品 | `work_id=337262351`，16 块，角色 `编程猫跳跳` |
+| 点按钮 → 选 `swap_src.bcm4` → 确认替换 | 角色变 `SWAP角色`，`work_id` 仍是 337262351，`work_name` 不变 |
+| 点「保存」 | `project_state.timestamp` 1795186215000 → 1795186630836（POST 已发） |
+| 全新开一个编辑器再打开该作品 | 角色 `SWAP角色` —— 云端确实被覆盖 |
+| 再用同一按钮换回原文件 + 保存 | 角色回到 `编程猫跳跳`，作品恢复原状 |
+
+### 坑
+
+- **页面里不止一个 `input[type=file]`**：应用自己的「打开电脑文件」也有一个，且排在前面。
+  自动化测试用 `querySelector('input[type=file]')` 会命中它，结果走成官方那条路
+  （内容换了但 `work_id` 被清空）。自己的 input 必须带 id。
+- **别用 `window.confirm`**：Electron 里是阻塞式对话框，CDP 注入的脚本会一直挂着。
+- 内容完全一致时没有「变化信号」（指纹看角色名 + 块数），所以等待循环最多等 3.2s 就往下走。
+
+### 开关 / 调试
+
+| 项 | 说明 |
+|---|---|
+| `?k4p_swap=0` / `localStorage.k4p_swap='0'` | 关掉这个功能（不注入按钮） |
+| `window.__k4pSwap.snapshot()` | `{on, busy, swaps, btn, work_id, work_name, last_file, last_work, err}` |
+| `window.__k4pSwap.swap('D:/x.bcm4')` | 跳过选文件和确认框，直接换（脚本/应急用） |
+| `window.__k4pSwap.off()` / `.on_()` | 移除 / 补回按钮 |
+
+局限：替换的前提是**当前已经打开一个云端作品**（要先联网打开），
+替换后即使断网也能继续编辑，联网后按「保存」即可写回。
+
+---
+
 ## 补丁器：`tools/patch_editor.js`
 
 ```bash
@@ -357,6 +432,7 @@ node tools/patch_editor.js --restore               # 从 .k4p.bak 还原并删�
 | `pan` | 平移改 CSS transform（4 处，含拖拽层清零） | bundle |
 | `cull` | 积木视口裁剪 + 节流 | 注入 `k4p-cull.js` + index.html |
 | `quiet` | 隐藏控件 `content-visibility:hidden` | 注入 `k4p-quiet.js` + index.html |
+| `swap` | 「以本地作品替换云端」按钮 | 注入 `k4p-cloudswap.js` + index.html |
 | `main` | 启动开关（perf bootstrap）+ 整页缩放（`MAIN_ZOOM`） | main/index.js |
 
 **改动后的验收流程**（每次都做）：

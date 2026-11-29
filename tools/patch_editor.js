@@ -20,6 +20,8 @@
  *      注意别加 --js-flags=--max-old-space-size=4096：这个 Electron 版本加了会直接卡死页面
  *   5. bundle：平移从 SVG transform 属性挪到 CSS transform（attribute 只留 scale）
  *      —— 属性一变整个 SVG 子树 layout 脏，cull 每帧读 CTM 就把它 flush 出来，拖视角 240ms/帧
+ *   6. index.html：注入 k4p-cloudswap.js（「保存」旁加「以本地作品替换」，用本地 .bcm4 覆盖当前云端作品内容，
+ *      work_id 不变 —— 走官方 project_load/load_bcm_json 的 retain_bcm_info，不碰保存链路）
  */
 const fs = require('fs');
 const path = require('path');
@@ -33,7 +35,14 @@ for (const a of args) {
   else if (a.startsWith('--steps=')) opt.steps = a.slice(8).split(',');
 }
 
-const MARK = { sel: '[k4p] 工作区加载失败', html: './k4p-perf.js', cull: './k4p-cull.js', quiet: './k4p-quiet.js', main: '/* k4p-perf-bootstrap' };
+const MARK = {
+  sel: '[k4p] 工作区加载失败',
+  html: './k4p-perf.js',
+  cull: './k4p-cull.js',
+  quiet: './k4p-quiet.js',
+  swap: './k4p-cloudswap.js',
+  main: '/* k4p-perf-bootstrap',
+};
 
 function findBundle(root) {
   const dir = path.join(root, 'resources', 'app', 'build');
@@ -307,6 +316,7 @@ function main() {
   const perfDst = path.join(root, 'resources', 'app', 'build', 'k4p-perf.js');
   const cullDst = path.join(root, 'resources', 'app', 'build', 'k4p-cull.js');
   const quietDst = path.join(root, 'resources', 'app', 'build', 'k4p-quiet.js');
+  const swapDst = path.join(root, 'resources', 'app', 'build', 'k4p-cloudswap.js');
 
   if (opt.restore) {
     for (const f of [bundle, html, mainJs].filter(Boolean)) {
@@ -315,6 +325,7 @@ function main() {
     if (fs.existsSync(perfDst)) fs.unlinkSync(perfDst);
     if (fs.existsSync(cullDst)) fs.unlinkSync(cullDst);
     if (fs.existsSync(quietDst)) fs.unlinkSync(quietDst);
+    if (fs.existsSync(swapDst)) fs.unlinkSync(swapDst);
     return;
   }
 
@@ -369,9 +380,11 @@ function main() {
   const perfSrc = path.join(__dirname, '..', 'src', 'editor', 'perf.js');
   const cullSrc = path.join(__dirname, '..', 'src', 'editor', 'cull.js');
   const quietSrc = path.join(__dirname, '..', 'src', 'editor', 'quiet.js');
+  const swapSrc = path.join(__dirname, '..', 'src', 'editor', 'cloudswap.js');
   if (!opt.check && want('perf')) fs.copyFileSync(perfSrc, perfDst);
   if (!opt.check && want('cull')) fs.copyFileSync(cullSrc, cullDst);
   if (!opt.check && want('quiet')) fs.copyFileSync(quietSrc, quietDst);
+  if (!opt.check && want('swap')) fs.copyFileSync(swapSrc, swapDst);
   const h = patchFile(html, [
     {
       skip: !want('perf'),
@@ -406,6 +419,22 @@ function main() {
         }
         const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
         return m ? s.replace(m[0], m[0] + '<script src="./k4p-quiet.js"></script>') : null;
+      },
+    },
+    {
+      skip: !want('swap'),
+      name: 'index.html 注入 k4p-cloudswap.js（以本地作品替换云端）',
+      already: (s) => s.includes(MARK.swap),
+      apply: (s) => {
+        for (const prev of [
+          '<script src="./k4p-quiet.js"></script>',
+          '<script src="./k4p-cull.js"></script>',
+          '<script src="./k4p-perf.js"></script>',
+        ]) {
+          if (s.includes(prev)) return s.replace(prev, prev + '<script src="./k4p-cloudswap.js"></script>');
+        }
+        const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
+        return m ? s.replace(m[0], m[0] + '<script src="./k4p-cloudswap.js"></script>') : null;
       },
     },
   ]);
