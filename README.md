@@ -4,11 +4,8 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#已知限制)
 [![Download:Release](https://img.shields.io/badge/Download-kitten4%E6%92%AD%E6%94%BE%E5%99%A8-brightgreen.svg)](https://github.com/Demgden/kitten4_player_pro/releases/latest)
 
-把 Kitten4（编程猫）作品当普通游戏玩：**本地 `.bcm4` 双击就开，作品号粘进输入框就能玩**，
-不用开编辑器，也不用先绕进社区网站。额外附有函数调用及性能消耗监测。
-
-本仓库只有播放器；桌面编辑器的性能副本是另一个独立项目
-（[kitten4-desktop-pro](https://github.com/Demgden/kitten4-desktop-pro)），两者互不依赖。
+kitten4播放器的本地优化版本， `.bcm4` 双击就开，作品号粘进输入框就能玩，性能/综合表现目前最佳。
+额外附有函数调用及性能消耗监测。
 
 | 能做 | 不搞 |
 |---|---|
