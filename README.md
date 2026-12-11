@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#已知限制)
 [![Download:Release](https://img.shields.io/badge/Download-kitten4%E6%92%AD%E6%94%BE%E5%99%A8-brightgreen.svg)](https://github.com/Demgden/kitten4_player_pro/releases/latest)
 
-kitten4播放器的本地优化版本， `.bcm4` 双击就开，作品号粘进输入框就能玩，性能/综合表现目前最佳。
+kitten4播放器的本地优化版本， `.bcm4` 双击就开，作品号粘进输入框就能玩，通常情况下能提供300%于官方的运行速度。性能/综合表现目前最佳。
 额外附有函数调用及性能消耗监测。
 
 | 能做 | 不搞 |
