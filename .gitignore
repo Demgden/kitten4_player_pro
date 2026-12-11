@@ -7,6 +7,7 @@ dist/
 # 本地调试 / 基准产物
 _probe/
 _bench/
+_tmp/
 
 # 本地测试作品（他人作品数据，不入库）
 examples/
@@ -16,6 +17,8 @@ examples/
 *.orig
 *.num_orig
 *.rt_orig
+*.df_orig
+*.blk_orig
 src/player/build/_k4probe.json
 
 # 本地产出笔记

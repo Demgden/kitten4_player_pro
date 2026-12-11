@@ -1,7 +1,6 @@
 # 播放器：实现笔记
 
 面向「要改这个项目的人」。使用说明见根目录 [README](../README.md)。
-编辑器副本是另一个项目，它的实现笔记在 [EDITOR.md](EDITOR.md)。
 
 播放器是纯前端产物（官方 `player_v2`），外面套一层 Electron 壳。外部行为只有三件事：
 打开本地 `.bcm4`、用作品号拉线上作品、可选登录。为了做到这三件事，内部把一个官方播放器
@@ -404,11 +403,9 @@ _bench/              profile / 截图 / 基准产物
 
 应用代码约 3000 行，`src/player/build/` 是官方产物约 11 MB，不含在内。
 
-编辑器副本的文件在 [EDITOR.md](EDITOR.md) 里单独列。
-
 ---
 
-## 调试开关（播放器）
+## 调试开关
 
 | 开关 | 作用 |
 |---|---|
@@ -455,4 +452,3 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS ./node_modules/electron/dist/electro
 否则 Electron 会以 Node 模式启动（`ELECTRON_RUN_AS_NODE` 被继承），且某些环境下 `NODE_OPTIONS`
 注入的 shim 会把 `fs.rmSync` 改成回收站操作，导致 G: 盘等路径删除报 `EBUSY`。
 
-这条对编辑器副本同样成立，见 [EDITOR.md](EDITOR.md#本地开发环境注意)。
