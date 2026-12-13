@@ -8,9 +8,11 @@ kitten4播放器的本地性能优化版本， `.bcm4` 双击就开，作品号�
 
 本项目对针对运行时进行性能优化，通常情况下能提供300%于官方的运行速度。
 
-不同于[NecoC](https://github.com/NekoX-Lab/NekoC)（实验性实验性编译器+运行时），本项目基于官方官方`player_v2`架构进行改良，兼容所有积木，综合表现目前最佳。（但仅包含kitten4）
+不同于[NecoC](https://github.com/NekoX-Lab/NekoC)（实验性实验性编译器+运行时），本项目基于官方官方`player_v2`架构进行改良，兼容`所有`积木，综合表现目前最佳。（但仅包含kitten4）
 
 额外附有函数调用及性能消耗监测。
+
+本readme对功能有详细介绍，如果想要更加简练的版本，见[pickcat](https://pickcat.dao3.fun/forum/post/01a1b445-701e-7307-8392-cf819aa8d815)
 
 | 能做 | 不搞 |
 |---|---|
