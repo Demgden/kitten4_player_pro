@@ -9,12 +9,20 @@
  *
  * 数据全部取运行时自己的对象，不解析生成代码：
  *   - run_mgr.update            → 一帧的脚本时间（含调度）
+ *     注意：一次「完整 tick」不一定等于一次 update —— warp 代码跑满时间片
+ *     （warp_interpreter_millisecond_time_limit）就会让出，把同一个 tick 切成若干次
+ *     update 去刷新屏幕（防 while 死循环）。所以帧的算法是「一 tick 跑完才算一帧」：
+ *     缓存 update 的时间、发现本 tick 被切开就先不结算，等它跑完再落一帧。
+ *     面板也只在完整 tick 的边界上刷新，tick 很快时仍按 SAMPLE_MS 的节拍，不每帧刷。
  *   - OptiRunner.do_step        → 一次「执行栈顶函数的一段脚本」，据此计时：
  *                                 进入前读栈顶 proc_id 归「自身耗时」，
  *                                 栈上每个 proc 都累加 → 「含子调用」，
  *                                 栈顶换人时记一条 父 → 子 的调用边
  *   - interpreter.step_outputs.after_potential_blocker（生成代码里的 X.EC）
  *                               → 每个积木执行一次，用来数「执行积木数」
+ *   - step_outputs.after_iteration（生成代码里的 X.EF）
+ *                               → 循环每次迭代问一次要不要让出；warp 上下文里返回 true
+ *                                 就说明本 tick 是被时间片/迭代上限切开的（没跑完）
  *   - step_outputs.proc_call    → 函数调用次数
  *   - programs[*].static_data   → 静态积木数（作参考，显示在 hover 里）
  *
@@ -26,6 +34,8 @@
 
   var now = performance.now.bind(performance);
   var COLW = 176;              // 详细信息每列宽度（与 CSS 保持一致）
+  var SAMPLE_MS = 400;         // 面板刷新节拍：tick 再快也不比这更勤
+  var GROUP_MAX_MS = 1000;     // 一直让不出去（warp 里的死循环）时，攒这么久就强行结算一帧
 
   var S = {
     on: false,
@@ -36,9 +46,14 @@
     origDo: null,
     acc: null,                 // tc -> { ms, blk, procs: Map<pid,{pid,self,inc,n}>, edges: Map<parent,Map<child,{ms,n}>> }
     accTotal: 0,
-    accFrames: 0,
+    accFrames: 0,              // 完整 tick 数（不是 update 次数）
     maxFrame: 0,
     lastFrames: -1,
+    chop: 0,                   // 本 tick 里有没有解释器被 warp 时间片切开
+    groupMs: 0,                // 尚未结算的「半个 tick」累积耗时
+    openTick: 0,               // 是否有一个 tick 还没跑完
+    openT: 0,                  // 那个 tick 开始攒的时间
+    slices: 0,                 // 窗口内 update 次数（用来算「切片/帧」）
     blocks: null,              // 静态积木数（参考）
     blocksAt: 0,
     host: null,
@@ -118,6 +133,11 @@
     S.accTotal = 0;
     S.accFrames = 0;
     S.maxFrame = 0;
+    S.slices = 0;
+    S.groupMs = 0;
+    S.openTick = 0;
+    S.openT = 0;
+    S.chop = 0;
   }
 
   /* -------- 每个解释器：给生成代码里的 X.EC / X.EA 挂计数（构造时已 bind，必须逐实例替换） -------- */
@@ -153,6 +173,23 @@
         return oCall.apply(null, arguments);
       };
     }
+
+    // X.EF（after_iteration）：循环每迭代一次问一次「要不要让出」。
+    // 非 warp 上下文固定返回 true（正常换帧，脚本本来就该在这里停），
+    // warp 上下文只在撞到时间片/迭代上限时返回 true —— 那一下意味着
+    // 「这个 tick 只执行了一半」，脚本会在下一次 update 接着跑。
+    // 注意 warp 的判定是 `current_frame.is_warped || 生成代码传的 warped`：
+    // 后者只是编译期的「在 warp 积木里」，普通循环被 warp 父函数带着跑时它是 false，
+    // 光看参数会漏掉一大半真实切片，所以要把当前帧也读一遍。
+    if (typeof so.after_iteration === 'function') {
+      var oIter = so.after_iteration;
+      it.__k4pOrigIter = oIter;
+      so.after_iteration = function (warped) {
+        var r = oIter.apply(null, arguments);
+        if (r && (warped || (it.current_frame && it.current_frame.is_warped))) S.chop = 1;
+        return r;
+      };
+    }
   }
 
   function hook(rm) {
@@ -186,17 +223,27 @@
 
     var origUpdate = S.origUpdate;
     proto.update = function () {
+      S.chop = 0;
       var t0 = now();
       try {
         return origUpdate.apply(this, arguments);
       } finally {
-        var dt = now() - t0;
+        var t = now();
+        var dt = t - t0;
         // 运行时重启后 frames 归零，统计窗口跟着重来
         if (typeof this.frames === 'number' && this.frames < S.lastFrames) resetAcc();
         if (typeof this.frames === 'number') S.lastFrames = this.frames;
         S.accTotal += dt;
-        S.accFrames++;
-        if (dt > S.maxFrame) S.maxFrame = dt;
+        S.slices++;
+        S.groupMs += dt;
+        if (S.chop) {
+          // 这一 tick 被 warp 时间片切开了：脚本下一次 update 接着跑，
+          // 所以先不结算成一帧，继续并进同一个「完整 tick」里。
+          if (!S.openTick) { S.openTick = 1; S.openT = t; }
+          else if (t - S.openT >= GROUP_MAX_MS) closeTick(t, 1);   // 兜底：一直让不出去
+        } else {
+          closeTick(t, 0);
+        }
       }
     };
 
@@ -274,6 +321,22 @@
     if (it.__k4pEdge) it.__k4pEdge.ms += dt;
   }
 
+  /**
+   * 结算一个「完整 tick」，算一帧。
+   * force=1 只用于兜底：warp 里跑死循环时永远等不到自然收尾，攒够 GROUP_MAX_MS 强行切一次。
+   * 结算之后如果离上次刷新已经够久，就在这个 tick 边界上刷面板 —— 这样面板看到的
+   * 永远是「整 tick 跑完」的数据，而 tick 很快时也不会变成每帧刷。
+   */
+  function closeTick(t, force) {
+    if (S.groupMs > S.maxFrame) S.maxFrame = S.groupMs;
+    S.groupMs = 0;
+    S.accFrames++;
+    // 兜底切开的：下一段还属于同一个死循环，继续按 GROUP_MAX_MS 节奏切
+    S.openTick = force;
+    S.openT = force ? t : 0;
+    if (S.on && t - S.winStart >= SAMPLE_MS) sample(1);
+  }
+
   function unhook() {
     var proto = S.hookedProto;
     if (proto) {
@@ -310,10 +373,12 @@
             so.proc_call = it.__k4pOrigCall;
             if ('EA' in so) so.EA = it.__k4pOrigCall;
           }
+          if (it.__k4pOrigIter) so.after_iteration = it.__k4pOrigIter;
         } catch (e) { /* ignore */ }
       }
       delete it.__k4pOrigEC;
       delete it.__k4pOrigCall;
+      delete it.__k4pOrigIter;
       delete it.__k4pPatched;
     }
   }
@@ -499,6 +564,9 @@
       other: sr.getElementById('kOther'),
       ftL: sr.getElementById('ftL'),
     };
+    S.el.fps.title = '完整 tick 的速率：整个 tick 跑完才算一帧。\n' +
+      '脚本跑满 warp 时间片会先让出屏幕（防 while 死循环），那几次 update 合并成一帧；\n' +
+      '顶栏「切片 N×」就是平均一个 tick 被切成了几次 update。';
     sr.getElementById('close').addEventListener('click', hide);
     sr.getElementById('tbProc').addEventListener('click', function () { setTab('proc'); });
     sr.getElementById('tbDet').addEventListener('click', function () { setTab('det'); });
@@ -945,9 +1013,9 @@
 
     S.el.fps.textContent = fps ? fps.toFixed(0) : '--';
     S.el.ms.textContent = fmtMs(frameAvg);
-    S.el.ms.title = '脚本每帧耗时（上一窗口峰值 ' + fmtMs(S.maxFrame) + ' ms）';
+    S.el.ms.title = '脚本每个完整 tick 的耗时（上一窗口峰值 ' + fmtMs(S.maxFrame) + ' ms）';
     S.el.blk.textContent = frames > 0 ? fmtInt(sumBlk() / frames) : '--';
-    S.el.blk.title = '每帧执行的积木次数（生成代码里每个积木经过一次让出检查算一次）\n' +
+    S.el.blk.title = '每个完整 tick 执行的积木次数（生成代码里每个积木经过一次让出检查算一次）\n' +
       '静态积木 ' + (S.blocks && S.blocks.total ? S.blocks.total.toLocaleString('en-US') : '--') + ' 块';
     S.el.other.textContent = (other < 0 ? 0 : other).toFixed(1) + ' ms · ' +
       (frameAvg > 0 ? Math.max(0, other) / frameAvg * 100 : 0).toFixed(0) + '%';
@@ -959,9 +1027,19 @@
     return n;
   }
 
-  function sample() {
+  /**
+   * 采样 + 刷面板。
+   * force=0（定时器那条路）：如果还有一个 tick 正被时间片切开，就先不动 ——
+   *   在半个 tick 上结算会把它的耗时/积木数劈到两个窗口里，看到的就又是「半帧」。
+   * force=1：由 closeTick 在**完整 tick 的边界**上触发，此时数据天然是整帧的。
+   */
+  function sample(force) {
     if (!S.on) return;
     var t = now();
+    // 还有一个 tick 正被时间片切开：等它跑完再结算，否则它的耗时/积木会被
+    // 劈到两个窗口里，看到的还是「半帧」。真迟迟不结束（运行时被停掉之类）
+    // 就照常刷一次，别让面板冻在那里。
+    if (!force && S.chop && S.openT && t - S.openT < SAMPLE_MS * 2) return;
     var rm = getRm();
     if (rm) {
       hook(rm);
@@ -974,7 +1052,11 @@
     }
 
     var frames = S.accFrames;
+    var slices = S.slices;
     if (frames < 1) {
+      // 窗口刚开、还没有一个完整 tick 落下来：什么都不动，
+      // 等 closeTick 在 tick 边界上刷（否则会把副标题刷成「等待运行时…」）
+      if (S.lastCtx && t - S.winStart < SAMPLE_MS * 2) return;
       S.el.sub.textContent = '等待运行时…';
       S.winStart = t;
       return;
@@ -990,7 +1072,9 @@
 
     var nInterp = S.blocks && S.blocks.nInterp;
     var idle = fps > 0 ? Math.max(0, 1000 / fps - frameAvg) : 0;
+    var per = slices / frames;      // 平均一个完整 tick 被切成几次 update
     S.el.sub.textContent = (ctx.actsAll.length + ' 角色 · ' + (nInterp || 0) + ' 解释器') +
+      (per > 1.05 ? ' · 切片 ' + per.toFixed(1) + '×' : '') +
       (idle > 0 ? ' · 空转 ' + idle.toFixed(1) + ' ms' : '');
 
     resetAcc();
@@ -1009,8 +1093,10 @@
       hook(rm);
       S.blocks = countBlocks(rm);
     }
-    S.timer = setInterval(sample, 400);
-    sample();
+    // 主节拍由 closeTick（完整 tick 边界）触发；这个定时器只是兜底：
+    // 运行时没跑起来/长时间空转时也要刷一次，免得面板停在旧数字上
+    S.timer = setInterval(sample, SAMPLE_MS);
+    sample(1);
   }
 
   function hide() {

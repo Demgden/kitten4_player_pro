@@ -315,9 +315,9 @@ work_id && is_login && 作品声明了云变量 && auth_type
 
 | 指标 | 取法 |
 |---|---|
-| 帧率 | `run_mgr.update` 的调用次数 / 实际经过时间（逻辑帧，跟下面的 ms 同一口径） |
-| 脚本 / 帧 | `run_mgr.update` 包一层计时，窗口内均值；峰值放在 tooltip |
-| 执行积木 | `interpreter.step_outputs.after_potential_blocker`（生成代码里的 `X.EC`）每个积木被调用一次，窗口内累计 ÷ 帧数 |
+| 帧率 | 完整 tick 数 / 实际经过时间（跟下面的 ms 同一口径） |
+| 脚本 / 帧 | 一个完整 tick 里所有 `run_mgr.update` 的耗时之和，窗口内均值；峰值放在 tooltip |
+| 执行积木 | `interpreter.step_outputs.after_potential_blocker`（生成代码里的 `X.EC`）每个积木被调用一次，窗口内累计 ÷ 完整 tick 数 |
 | 角色占比 | `OptiRunner.do_step` 的耗时按 `interp.metadata.typeclass_id` 归并 → 克隆体算在同一个角色下 |
 | 角色内函数 | 同一次 `do_step` 的耗时归给栈顶 `proc_id`（自身）；栈上每个 `proc_id` 都累加（含子调用） |
 | 调用边 | 栈顶换人时记一条 `proc_stack[-2] → proc_stack[-1]` 的边；栈变深算一次调用。详细信息的每一列就是某个 `proc_id` 的边表 |
@@ -326,6 +326,15 @@ work_id && is_login && 作品声明了云变量 && auth_type
 
 几个实现上的取舍：
 
+- **一帧 = 一个完整 tick，不是一次 `update()`**：warp 代码跑满时间片
+  （`warp_interpreter_millisecond_time_limit`，播放器里是 100 ms）就会先让出、让屏幕刷新，
+  于是同一个 tick 被切成好几次 `update()`（这是防 `while` 死循环的机制）。按 `update()`
+  计帧的话，面板拿到的就是「某一帧执行了一半」的数。现在的做法：
+  `step_outputs.after_iteration`（生成代码里每个循环末尾的 `X.EF`）在 warp 上下文里返回
+  `true` 就说明本 tick 没跑完，把这几次 `update()` 的耗时、积木数先攒着，等整 tick 收尾
+  才落一帧；面板也只在完整 tick 的边界上结算刷新，tick 很快时仍按 400 ms 的节拍，不会
+  变成每帧刷。顶栏「切片 N×」＝窗口内平均一个 tick 被切成几次 `update()`。
+  兜底：一直让不出去（warp 里真死循环）时，攒够 1 s 强行结算一帧，免得面板冻住。
 - **只在面板打开时打补丁**：`hide()` 会把 `prototype.update` / `_step` / `do_step` 原样放回去，
   并把每个解释器 `step_outputs` 里换过的 `EC` / `EA` 恢复成原引用。关闭后零开销，
   这点用 `proto.update === orig`、`it.step_outputs.proc_call === raw` 验证过。
@@ -339,7 +348,7 @@ work_id && is_login && 作品声明了云变量 && auth_type
   按解释器分组会得到一屏同名条目；按 typeclass 归并才是「这个角色一共吃了多少」。
 - **`proc_id` 就是函数名**（`"墙碰撞"` / `"函数3"`，主脚本是 `__main__`），不需要额外的名字表。
 - **不用 rAF 算帧率**：rAF 频率反映的是浏览器合成帧率，作品逻辑 tick 可能远低于它
-  （实测面板里 rAF 60 fps、逻辑 22 fps 同时出现）。用 update 次数除以实际耗时才能和「脚本/帧」对上：
+  （实测面板里 rAF 60 fps、逻辑 22 fps 同时出现）。用完整 tick 数除以实际耗时才能和「脚本/帧」对上：
   `脚本 + 其他 + 空转 ≈ 1000/帧率`。
 - **两页的数据口径不同**：进程页的条按「占脚本时间」画（同一根尺子，能看出这台机器被谁吃了），
   详细信息页的条按**本列第一名**归一（窄列里绝对值全挤在 2% 以下，看不出差异），右边数字仍是真实 ms。
@@ -350,7 +359,7 @@ work_id && is_login && 作品声明了云变量 && auth_type
 对外入口：`window.__k4pProf.show() / hide() / toggle() / tab('proc'|'det') / snapshot()`；
 壳侧的 `toggle-profiler` IPC 只是转发一次 `toggle()`。
 `snapshot()` 返回 `{frame, roles: {tc: {ms, blk, fns: {pid: {self, inc, n}}, edges: {父: {子: {ms, n}}}}}, blocks}`，
-方便外部脚本直接取数。
+方便外部脚本直接取数（`frame` 是每个**完整 tick** 的脚本耗时，不是每次 `update()` 的）。
 
 ---
 

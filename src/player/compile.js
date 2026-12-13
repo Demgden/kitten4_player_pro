@@ -183,6 +183,154 @@
     return String(x);
   }
 
+  // ---------- 生成代码分块（阶段3d·V8 优化上限） ----------
+  /**
+   * 代码生成器「一个过程 = 一个函数」。大过程会生成 5 MB 级的单函数（本仓库实测
+   * pcStep：5209 KB / 68226 个 case / 27447 个动态槽），**远超 V8 的优化字节码上限**：
+   * %GetOptimizationStatus 显示它永远停在 Sparkplug 基线（IsFunction|Baseline），
+   * 而同作品里 818 KB 的过程已经能进 Maglev、69 KB 的能进 TurboFan。
+   *
+   * 同一份作品里：基线解释 1.53 µs/块，Maglev 过的 0.43 µs/块 —— 3.5×。
+   *
+   * 生成代码本身是一棵 `switch (X.DB[g])` 的嵌套树（pcStep 有 5078 个），把它按
+   * 「每层 switch 一个函数」拆开，单个函数的自身语句体只有几十 KB（实测最大 20 KB），
+   * V8 就能正常优化。
+   *
+   * 语义：
+   *   - `switch (X.DB[g]) {B}` → `if (S(X)) return true;`，S 里是原 switch 加 `return false`。
+   *     进 switch → 命中 case → 顺序贯穿 → 走出 switch，与原来完全一致。
+   *   - 生成代码里所有 `return;` 都是让出点（EC/EF 返回 true），在函数体内改成
+   *     `return true;` 逐层上抛，最终让 optifun 直接返回（脚本返回值本来就被丢弃）。
+   *   - 含 `break Bn` / `continue Bn` 且标签在外层的 switch 不拆、就地内联，避免跨函数。
+   */
+  /**
+   * minKB 默认 1024：实测同作品里 818 KB 的过程 V8 还能进 Maglev，拆分它没有收益
+   * （反而多一层调用），而 5 MB 的过程永远停在基线。门槛取在「已知能优化」之上，
+   * 只拆明显超限的函数 —— 64 KB 门槛的对照实验是 −14%，说明拆小函数是负收益。
+   */
+  var SPLIT = { enabled: true, minKB: 1024, fns: 0, inlined: 0, procs: 0, ms: 0, maxKB: 0 };
+
+  var SWITCH_RE = /switch \((?:X\.)?DB\[(\d+)\]\) \{/y;
+  var LABEL_DEF_RE = /([A-Za-z_$][\w$]*)\s*:\s*(?:while|for|do\b|\{)/g;
+  var LABEL_REF_RE = /\b(?:break|continue)\s+([A-Za-z_$][\w$]*)/g;
+
+  /** 所有 switch(X.DB[g]) 节点（含嵌套）与所有 return; 位置；跳过字符串字面量 */
+  function scanSwitches(src) {
+    var roots = [];
+    var stack = [];
+    var returns = [];
+    var i = 0;
+    var inStr = null;
+    var n = src.length;
+    while (i < n) {
+      var ch = src.charAt(i);
+      if (inStr) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === inStr) inStr = null;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; i++; continue; }
+      if (ch === 's') {
+        SWITCH_RE.lastIndex = i;
+        var m = SWITCH_RE.exec(src);
+        if (m) {
+          var parent = null;
+          for (var k = stack.length - 1; k >= 0; k--) {
+            if (stack[k].kind === 'switch') { parent = stack[k].node; break; }
+          }
+          var node = { g: +m[1], start: i, bodyAt: i + m[0].length, children: [], parent: parent };
+          if (parent) parent.children.push(node); else roots.push(node);
+          stack.push({ kind: 'switch', node: node });
+          i = node.bodyAt;
+          continue;
+        }
+      }
+      if (ch === 'r' && src.substr(i, 7) === 'return;') { returns.push(i); i += 7; continue; }
+      if (ch === '{') { stack.push({ kind: 'block' }); i++; continue; }
+      if (ch === '}') {
+        var f = stack.pop();
+        if (f && f.kind === 'switch') f.node.end = i;
+        i++;
+        continue;
+      }
+      i++;
+    }
+    return { roots: roots, returns: returns };
+  }
+
+  /** 段内每个 break/continue 的标签是否都定义在段内 */
+  function labelSafe(text) {
+    LABEL_DEF_RE.lastIndex = 0;
+    var m;
+    var defs = {};
+    while ((m = LABEL_DEF_RE.exec(text))) defs[m[1]] = 1;
+    LABEL_REF_RE.lastIndex = 0;
+    while ((m = LABEL_REF_RE.exec(text))) if (!defs[m[1]]) return false;
+    return true;
+  }
+
+  /** 把一个巨型 optifun 拆成一组以 switch 为单位的函数；失败返回 null */
+  function splitSwitches(src) {
+    var sc = scanSwitches(src);
+    if (sc.roots.length !== 1) return null;
+    var root = sc.roots[0];
+    var defs = [];
+    var seq = 0;
+    var inlined = 0;
+    var maxLen = 0;
+    var converted = 0;
+
+    function build(node) {
+      var kids = [];
+      for (var q = 0; q < node.children.length; q++) {
+        kids.push({ c: node.children[q], r: build(node.children[q]) });
+      }
+      var body = '';
+      var cur = node.bodyAt;
+      for (var z = 0; z < kids.length; z++) {
+        body += src.slice(cur, kids[z].c.start) + kids[z].r.text;
+        cur = kids[z].c.end + 1;
+      }
+      body += src.slice(cur, node.end);
+
+      if (!labelSafe(body)) {
+        inlined++;
+        return { text: 'switch (X.DB[' + node.g + ']) {' + body + '}' };
+      }
+
+      var ft = body.replace(/return;/g, function () { converted++; return 'return true;'; });
+      // 帧字段统一在本函数内提局部。输入可能是 `X.DB[...]`（未提局部）或裸 `DB[...]`，
+      // 两种都要先算出「用到哪些字段」，再统一转成裸名 + 声明，缺一不可。
+      var bare = ft.replace(/\bX\.(?:DB|DA|BC|BA)\b/g, '');
+      var fields = [];
+      var names = ['DB', 'DA', 'BC', 'BA'];
+      for (var q2 = 0; q2 < names.length; q2++) {
+        var nm = names[q2];
+        if (new RegExp('\\b' + nm + '\\b').test(bare) || ft.indexOf('X.' + nm) >= 0) fields.push(nm);
+      }
+      ft = ft.replace(/\bX\.(DB|DA|BC|BA)\b/g, function (all, f) { return f; });
+      var hoist = '';
+      if (fields.length) {
+        var hs = [];
+        for (var q3 = 0; q3 < fields.length; q3++) hs.push(fields[q3] + '=X.' + fields[q3]);
+        hoist = 'var ' + hs.join(',') + ';';
+      }
+      var fnBody = hoist + 'switch (X.DB[' + node.g + ']) {' + ft + '}return false;';
+      var name = '__k4pS' + (seq++);
+      defs.push('var ' + name + '=function(X){' + fnBody + '};');
+      if (fnBody.length > maxLen) maxLen = fnBody.length;
+      return { text: 'if (' + name + '(X)) return true;' };
+    }
+
+    var r = build(root);
+    var head = src.slice(0, root.start).replace(/^[\s\S]*?function optifun\(X\) \{/, '');
+    var tail = src.slice(root.end + 1);
+    var out = defs.join('') + 'return function optifun(X) {' + head +
+      r.text.replace('return true;', 'return;') + tail;
+    return { src: out, fns: defs.length, inlined: inlined, converted: converted, maxKB: Math.round(maxLen / 1024) };
+  }
+
   function transformOptifun(src) {
     if (!OPT.enabled || typeof src !== 'string') return src;
     if (src.indexOf('function optifun(X)') < 0) return src;
@@ -200,6 +348,28 @@
     );
     // 3) 折叠死写（要在提局部之前做，正则只认 X.DB[ 这个写法）
     if (s.indexOf('X.DB[') >= 0) s = collapseSkeleton(s, collectTargets(s));
+
+    // 3b) 超长函数按 switch 拆块（V8 只优化小函数）
+    if (SPLIT.enabled && s.length >= SPLIT.minKB * 1024) {
+      var t0 = Date.now();
+      try {
+        var r = splitSwitches(s);
+        if (r) {
+          SPLIT.procs++;
+          SPLIT.fns += r.fns;
+          SPLIT.inlined += r.inlined;
+          SPLIT.ms += Date.now() - t0;
+          if (r.maxKB > SPLIT.maxKB) SPLIT.maxKB = r.maxKB;
+          s = r.src;
+          OPT.saved += src.length - s.length;
+          OPT.fns++;
+          return s;
+        }
+      } catch (e) {
+        log('分块异常（保留整函数）', (e && e.message) + '');
+      }
+    }
+
     // 4) 帧字段提局部
     s = hoistFrameFields(s);
 
@@ -484,6 +654,49 @@
     var optOff = !!window.__k4pOptOff || /[?&]k4p_opt=0/.test(location.search);
     if (!optOff) { try { optOff = localStorage.getItem('k4p_opt') === '0'; } catch (_) {} }
     if (optOff) { OPT.enabled = false; log('optifun 骨架改写已关闭（k4p_opt=0）'); }
+
+    // 分块单独一个开关（?k4p_split=0 / localStorage.k4p_split='0'），阈值可调
+    var splitOff = !!window.__k4pSplitOff || /[?&]k4p_split=0/.test(location.search);
+    if (!splitOff) { try { splitOff = localStorage.getItem('k4p_split') === '0'; } catch (_) {} }
+    if (splitOff) SPLIT.enabled = false;
+    try {
+      var kb = /[?&]k4p_split_kb=(\d+)/.exec(location.search);
+      if (kb) SPLIT.minKB = Math.max(16, +kb[1]);
+      else if (window.__k4pSplitKB) SPLIT.minKB = Math.max(16, +window.__k4pSplitKB);
+      else if (localStorage.getItem('k4p_split_kb')) SPLIT.minKB = Math.max(16, +localStorage.getItem('k4p_split_kb'));
+    } catch (_) {}
+    window.__k4pSplitStats = function () {
+      return {
+        enabled: SPLIT.enabled, minKB: SPLIT.minKB, procs: SPLIT.procs, fns: SPLIT.fns,
+        inlined: SPLIT.inlined, ms: SPLIT.ms, maxChunkKB: SPLIT.maxKB,
+      };
+    };
+    window.__k4pSplitSet = function (v) { SPLIT.enabled = !!v; return SPLIT.enabled; };
+
+    // 旧作品兼容：列表越界读取
+    // 官方内核留了 legacy.lists_get_value_allow_return_undefined（默认关 → 越界抛
+    // lists_get_value_bad_index，整局停掉）。老作品里「先读后填」的写法很常见，
+    // 一旦某次读到越界就直接报错停运。打开这个开关后越界返回空值，与官方给老作品的
+    // 兼容口径一致。?k4p_legacy_list=1 / localStorage.k4p_legacy_list='1' / K4P_LEGACY_LIST=1
+    var legacyOn = !!window.__k4pLegacyList || /[?&]k4p_legacy_list=1/.test(location.search);
+    if (!legacyOn) { try { legacyOn = localStorage.getItem('k4p_legacy_list') === '1'; } catch (_) {} }
+    window.__k4pLegacyListSet = function (v) {
+      var util = window.__k4c && window.__k4b && window.__k4c.get(window.__k4b.Util);
+      var cfg = util && util.config && util.config.get && util.config.get();
+      if (!cfg || !cfg.legacy) return false;
+      cfg.legacy.lists_get_value_allow_return_undefined = !!v;
+      return cfg.legacy.lists_get_value_allow_return_undefined;
+    };
+    if (legacyOn) {
+      var lt = 0;
+      var liv = setInterval(function () {
+        if (++lt > 600) { clearInterval(liv); return; }
+        if (!containerReady()) return;
+        clearInterval(liv);
+        try { log('列表越界读取按旧作品兼容（返回空）:', window.__k4pLegacyListSet(true)); }
+        catch (e) { log('legacy 开关设置失败', (e && e.message) + ''); }
+      }, 10);
+    }
 
     var off = !!window.__k4pCGOff || /[?&]k4p_cg=0/.test(location.search);
     if (!off) { try { off = localStorage.getItem('k4p_cg') === '0'; } catch (_) {} }
