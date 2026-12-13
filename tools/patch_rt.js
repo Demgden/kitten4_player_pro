@@ -102,6 +102,15 @@ const NEW_APB =
 const OLD_GVL_TAIL = 'return null==this.variables[t]&&(this.variables[t]=e),this.variables[t]}';
 const NEW_GVL_TAIL = 'var K=this.variables[t];return null==K&&(K=e,this.variables[t]=e),K}';
 
+// --- 列表越界读取：接到「旧作品兼容」开关上 ---
+// 官方留了 legacy.lists_get_value_allow_return_undefined（默认 false → 越界抛
+// lists_get_value_bad_index，整个作品直接停运）。老作品里「先读后填」的写法很常见，
+// 播放器打开老作品时按旧口径（返回空值）更贴合官方播放器的历史行为。
+// 这里把硬编码的 !1 改成读全局开关：window.__k4pLegacyList === true 时生效，
+// 默认仍是 false（不改变现有行为）。
+const OLD_LEGACY = 'legacy:{lists_get_value_allow_return_undefined:!1}';
+const NEW_LEGACY = 'legacy:{lists_get_value_allow_return_undefined:!0===window.__k4pLegacyList}';
+
 const PATCHES = [
   { name: 'get_list_id 缓存反查', old: OLD_GLI, new: NEW_GLI, tag: '__k4lidC' },
   { name: '域函数调用去 Promise 分配', old: OLD_PROMISE, new: NEW_PROMISE, tag: 'o instanceof Promise' },
@@ -111,6 +120,8 @@ const PATCHES = [
   { name: '让出判定短路（must_yield）', old: OLD_MY, new: NEW_MY, tag: 'M.interpreters_needing_dispose[G]' },
   { name: '让出判定短路（after_potential_blocker）', old: OLD_APB, new: NEW_APB, tag: 'var G=this.root_block_id' },
   { name: '变量读取去重复查表', old: OLD_GVL_TAIL, new: NEW_GVL_TAIL, tag: 'var K=this.variables[t]' },
+  // 出现两处（heart 默认配置 + Config.set 的兜底合并），全部替换
+  { name: '列表越界读取接兼容开关', old: OLD_LEGACY, new: NEW_LEGACY, tag: '!0===window.__k4pLegacyList', all: true },
 ];
 
 function status() {
@@ -130,12 +141,18 @@ function apply() {
   let src = fs.readFileSync(file, 'utf8');
   const done = [];
   const skipped = [];
+  // K4P_ONLY=名字1|名字2：只应用这些补丁（二分定位用）；K4P_SKIP=...：跳过这些
+  const only = (process.env.K4P_ONLY || '').split('|').filter(Boolean);
+  const skip = (process.env.K4P_SKIP || '').split('|').filter(Boolean);
   for (const p of PATCHES) {
+    if (only.length && !only.some((k) => p.name.includes(k))) continue;
+    if (skip.some((k) => p.name.includes(k))) continue;
     if (src.includes(p.tag)) { skipped.push(p.name); continue; }
     const n = src.split(p.old).length - 1;
-    if (n !== 1) throw new Error(`锚点不唯一：${p.name}（命中 ${n} 次）`);
-    src = src.replace(p.old, p.new);
-    done.push(p.name);
+    if (!p.all && n !== 1) throw new Error(`锚点不唯一：${p.name}（命中 ${n} 次）`);
+    if (p.all && n < 1) throw new Error(`锚点未命中：${p.name}`);
+    src = p.all ? src.split(p.old).join(p.new) : src.replace(p.old, p.new);
+    done.push(p.name + (n > 1 ? `（${n} 处）` : ''));
   }
   fs.writeFileSync(file, src, 'utf8');
   return { done, skipped, size: src.length };

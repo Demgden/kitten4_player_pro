@@ -49,6 +49,11 @@ const PATCHES = [
   },
 
   // ---------- provider（3 参数，len=3，运行时真正注册的）----------
+  // 【注意】官方的 f(A,B,OP) 不是简单加减乘：里面有 __k4native 分支、|w|<8000 时
+  // Math.round(w*1e12)/1e12 的小数归一、int32 结果判定，最后才落到 Decimal。
+  // 下面两个「整数快路径」只复刻了「int32 原地返回」这一层。
+  // 2026-12-13 曾据此怀疑它们导致 florr 的列表越界，但单调采样不可靠：
+  // 纯净运行时同样会以相同方式失败（florr 的失败是概率性的），故保留、不算元凶。
   {
     name: '[provider] math_arithmetic 整数快路径',
     old: 'math_arithmetic:function(t,e,n){return f(t.A,t.B,t.OP)}',
@@ -67,8 +72,11 @@ const PATCHES = [
       'lists_replace:function(t,e,n){o(t.VAR);var a=t.INDEX;' +
       'if(void 0===a||!i.isNaN(a)&&i.isNumber(a)&&0!==a){a=a>0?a-1:a;var s=t.VAR;' +
       '"last"===t.TYPE&&(a=s.length-1);' +
-      'a>=0&&a<s.length?s[a]=t.VALUE:s.splice(a,1,t.VALUE);r(n,s)}}',
-    tag: 'a>=0&&a<s.length?s[a]=t.VALUE:s.splice(a,1,t.VALUE)',
+      // 必须和 splice 完全等价：只有「非负整数下标」才能走 s[a]=V。
+      // 官方是 s.splice(a,1,V)，下标为小数时 splice 会截断成整数、null 会当 0；
+      // 而 s[a]=V 在小数下标下只是加了个属性、列表根本没变（florr 的删除链就是这样炸的）。
+      'a===(a|0)&&a>=0&&a<s.length?s[a]=t.VALUE:s.splice(a,1,t.VALUE);r(n,s)}}',
+    tag: 'a===(a|0)&&a>=0&&a<s.length?s[a]=t.VALUE:s.splice(a,1,t.VALUE)',
   },
   {
     name: '[provider] change_variable 整数快路径',
@@ -100,7 +108,13 @@ function apply() {
   let src = fs.readFileSync(file, 'utf8');
   const done = [];
   const skipped = [];
+  // K4P_ONLY=名字1|名字2：只应用这些补丁（二分定位用）；K4P_SKIP=...：跳过这些
+  const only = (process.env.K4P_ONLY || '').split('|').filter(Boolean);
+  const skip = (process.env.K4P_SKIP || '').split('|').filter(Boolean);
   for (const p of PATCHES) {
+    if (p.enabled === false) continue;
+    if (only.length && !only.some((k) => p.name.includes(k))) continue;
+    if (skip.some((k) => p.name.includes(k))) continue;
     if (src.includes(p.tag)) { skipped.push(p.name); continue; }
     const n = src.split(p.old).length - 1;
     if (n !== 1) throw new Error(`锚点不唯一：${p.name}（命中 ${n} 次）`);

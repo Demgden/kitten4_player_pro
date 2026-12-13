@@ -350,7 +350,9 @@ class PlayerServer {
         }
       };
       for (const gid of sc.group_order || []) walk(gid);
-      order.reverse();
+      // K4P_ACTOR_ORDER=keep：调试用。保留图层顺序（不反转），用于验证「角色创建/初始化
+      // 顺序」是否影响作品初始化（例如初始化缓存类过程必须早于其他角色的当开始）。
+      if (process.env.K4P_ACTOR_ORDER !== 'keep') order.reverse();
       // 兜底：没进任何图层的角色也要留在场景里，否则运行时根本看不见它
       for (const [aid, a] of Object.entries(th.actors)) {
         if (a && a.scene === sid && !seen.has(aid)) order.push(aid);
@@ -404,7 +406,11 @@ class PlayerServer {
       return res.end('not found');
     }
     const boot = '<script>window.__K4P_WORK_ID=' + JSON.stringify(this.workId || '')
-      + ';window.__K4P_LOGGED_IN=' + (this.user ? 'true' : 'false') + ';</script>';
+      + ';window.__K4P_LOGGED_IN=' + (this.user ? 'true' : 'false') + ';'
+      // K4P_SPLIT_KB：调试用。分块阈值（KB），给个很大的值等于关掉分块，用于 A/B
+      + 'window.__k4pSplitKB=' + JSON.stringify(process.env.K4P_SPLIT_KB || '') + ';'
+      // K4P_LEGACY_LIST=1：列表越界读取返回空值（老作品兼容口径），否则按内核默认抛错
+      + 'window.__k4pLegacyList=' + (process.env.K4P_LEGACY_LIST === '1' ? 'true' : 'false') + ';</script>';
     html = html.replace('<!--K4P_INJECT-->', boot);
     res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
