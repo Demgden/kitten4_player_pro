@@ -19,6 +19,8 @@ examples/
 *.rt_orig
 *.df_orig
 *.blk_orig
+*.loader_orig
+*.widget_orig
 src/player/build/_k4probe.json
 
 # 本地产出笔记

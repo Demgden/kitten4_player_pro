@@ -97,9 +97,11 @@ async function waitTargets() {
     if (!cur) throw new Error('no-instance');
   } catch (_) { /* 没有在跑的实例，自己起一个 */ }
 
+  // 独立 user-data-dir：避免被打包版/上一个实例的单实例锁挡掉（拿到锁失败会静默 quit）
+  const udArg = opt.attach ? [] : ['--user-data-dir=' + path.join(ROOT, '_tmp', 'ud_probe_' + process.pid), '--no-sandbox'];
   const argv = opt.dev
-    ? [path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe'), ['.', project || '', '--remote-debugging-port=' + opt.port]]
-    : [EXE, [project || '', '--remote-debugging-port=' + opt.port]];
+    ? [path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe'), ['.', project || '', '--remote-debugging-port=' + opt.port, ...udArg]]
+    : [EXE, [project || '', '--remote-debugging-port=' + opt.port, ...udArg]];
 
   if (!opt.attach) {
     child = spawn(argv[0], argv[1], {
@@ -132,6 +134,9 @@ async function waitTargets() {
   await c.ready;
   await c.send('Runtime.enable');
   await c.send('Log.enable').catch(() => {});
+  // 后台窗口会被 Chromium 把 rAF/timer 节流到 1fps，测性能前先激活
+  await c.send('Page.enable').catch(() => {});
+  await c.send('Page.bringToFront').catch(() => {});
   if (opt.inject) {
     await c.send('Page.enable');
     const injectCode = fs.readFileSync(path.resolve(opt.inject), 'utf8');

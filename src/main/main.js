@@ -6,6 +6,14 @@ const { PlayerServer } = require('./server');
 const { OnlineWorks, resolveInput, parseWorkId, isOnline } = require('./online');
 const { Auth, applyCookies } = require('./auth');
 
+// 启动开关（和编辑器副本同一组，来自编辑器那边的实测结论）：放在 app ready 之前才生效。
+// 窗口失焦 / 被别的窗口挡住 / 最小化时，Chromium 默认会把渲染进程降级、定时器降到 1s 一次，
+// 作品里的计时器、等待、逐帧逻辑会跟着变慢；GPU 光栅 + 忽略显卡黑名单让老显卡也走 GPU 合成。
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+
 const PLAYER_DIR = path.join(__dirname, '..', 'player');
 const SHELL_PAGE = path.join(__dirname, '..', 'shell', 'index.html');
 const CHROME_H = 38;
@@ -17,6 +25,11 @@ let online = null;
 let auth = null;
 let current = null;   // { path, name, title, width, height, size, online? }
 let chromeVisible = true;
+
+// 运行时错误独立窗口
+let errorWin = null;
+let lastRuntimeError = null;   // { raw, projectUrl, at }
+let errorRestartTimer = null;
 
 const stateFile = () => path.join(app.getPath('userData'), 'state.json');
 
@@ -112,6 +125,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: false,
       autoplayPolicy: 'no-user-gesture-required',
+      backgroundThrottling: false,
     },
   });
 
@@ -142,7 +156,7 @@ function createWindow() {
   win.on('resize', layout);
   win.on('enter-full-screen', () => { setChrome(false); layout(); });
   win.on('leave-full-screen', () => { setChrome(true); layout(); });
-  win.on('closed', () => { win = null; playerView = null; });
+  win.on('closed', () => { clearRuntimeError(); win = null; playerView = null; });
 
   win.webContents.on('did-finish-load', () => {
     win.show();
@@ -167,6 +181,64 @@ function setChrome(v) {
 
 function sendToShell(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+/* ---------- 运行时错误：独立定位窗口 ---------- */
+function closeErrorWindow() {
+  if (errorRestartTimer) { clearTimeout(errorRestartTimer); errorRestartTimer = null; }
+  const w = errorWin;
+  errorWin = null;
+  if (w && !w.isDestroyed()) {
+    try { w.close(); } catch (_) {}
+  }
+}
+
+function clearRuntimeError() {
+  lastRuntimeError = null;
+  closeErrorWindow();
+}
+
+function createErrorWindow() {
+  const w = new BrowserWindow({
+    width: 900,
+    height: 720,
+    minWidth: 560,
+    minHeight: 420,
+    parent: win || undefined,
+    show: false,
+    backgroundColor: '#0d1118',
+    title: '作品运行出错了 — Kitten4 播放器',
+    icon: path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(PLAYER_DIR, 'errpreload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  try { w.setMenuBarVisibility(false); } catch (_) {}
+  errorWin = w;
+  w.once('ready-to-show', () => {
+    if (w.isDestroyed()) return;
+    try { w.show(); w.focus(); } catch (_) {}
+  });
+  w.on('closed', () => { if (errorWin === w) errorWin = null; });
+  w.loadURL(server.origin + '/k4p/errview?t=' + Date.now()).catch(() => {});
+  return w;
+}
+
+function showRuntimeError(raw) {
+  if (!raw || !win || win.isDestroyed()) return;
+  lastRuntimeError = { raw, projectUrl: server.playerUrl, at: Date.now() };
+  if (errorRestartTimer) { clearTimeout(errorRestartTimer); errorRestartTimer = null; }
+  if (errorWin && !errorWin.isDestroyed()) {
+    try { errorWin.webContents.send('k4p-err-update', lastRuntimeError); } catch (_) {}
+    if (errorWin.isMinimized()) errorWin.restore();
+    try { errorWin.show(); errorWin.focus(); } catch (_) {}
+    return;
+  }
+  createErrorWindow();
 }
 
 /**
@@ -200,6 +272,13 @@ function installAuthNetwork() {
       if (stat.err.length < 20) stat.err.push('ERR ' + d.error + ' ' + d.url.slice(-40));
     });
   }
+
+  // MIDI 音色库（kn-cdn /kitten/midi/*）：重定向到本地缓存代理（server.js /k4p/sf），
+  // 首次在线拉取后落盘，之后离线也能初始化 MIDI，不再出现「打开作品失败」。
+  ses.webRequest.onBeforeRequest({ urls: ['https://kn-cdn.codemao.cn/kitten/midi/*'] }, (details, cb) => {
+    if (!server) return cb({});
+    cb({ redirectURL: server.origin + '/k4p/sf?u=' + encodeURIComponent(details.url) });
+  });
 
   const setHeader = (headers, name, value) => {
     for (const k of Object.keys(headers)) {
@@ -241,6 +320,7 @@ async function openProject(file, extra) {
   if (!meta.hasCompile) {
     console.log('[k4p] 作品缺少 compile_result，将由页面侧编译器补全:', file);
   }
+  clearRuntimeError();
 
   // 在线作品：标题优先用接口给的作品名（缓存文件名只是一串数字，没有意义）
   const on = (extra && extra.online) || null;
@@ -290,6 +370,7 @@ async function openProject(file, extra) {
 }
 
 function closeProject() {
+  clearRuntimeError();
   current = null;
   server.setProject(null);
   if (playerView) {
@@ -303,6 +384,55 @@ function closeProject() {
 }
 
 function registerIpc() {
+  // 播放器页面运行时错误 → 独立错误定位窗口
+  ipcMain.on('k4p-runtime-error', (e, payload) => {
+    if (!playerView || playerView.webContents.isDestroyed() || e.sender !== playerView.webContents) return;
+    showRuntimeError(payload);
+  });
+
+  ipcMain.handle('k4p-errview-init', (e) => {
+    if (!errorWin || e.sender !== errorWin.webContents) return null;
+    return lastRuntimeError;
+  });
+
+  ipcMain.handle('k4p-errview-restart', async (e) => {
+    if (!errorWin || e.sender !== errorWin.webContents) return { ok: false, message: '窗口已失效' };
+    if (errorRestartTimer) { clearTimeout(errorRestartTimer); errorRestartTimer = null; }
+    let restarted = false;
+    try {
+      if (playerView && !playerView.webContents.isDestroyed()) {
+        restarted = await playerView.webContents.executeJavaScript(
+          '(function(){try{if(typeof window.__k4pErrRestart==="function"){window.__k4pErrRestart();return true;}return false;}catch(e){return false;}})()',
+          true
+        );
+      }
+    } catch (ex) {
+      console.error('[k4p:err] restart failed', ex && ex.message);
+    }
+    if (!restarted) {
+      // 兜底：页面里没有 __k4pErrRestart（例如脚本未生效）时重载播放器页面
+      try {
+        if (current && playerView && !playerView.webContents.isDestroyed()) {
+          await playerView.webContents.loadURL(server.playerUrl + '?t=' + Date.now());
+        }
+      } catch (_) {}
+    }
+    errorRestartTimer = setTimeout(async () => {
+      errorRestartTimer = null;
+      if (!errorWin || errorWin.isDestroyed()) return;
+      let frozen = false;
+      try {
+        if (playerView && !playerView.webContents.isDestroyed()) {
+          frozen = !!(await playerView.webContents.executeJavaScript('!!window.__k4pErrFrozen', true));
+        }
+      } catch (_) { frozen = false; }
+      // 重启成功（没有再次进入报错冻结）→ 关闭错误窗口；
+      // 期间若再次报错，showRuntimeError 会取消本定时器并刷新窗口内容
+      if (!frozen) closeErrorWindow();
+    }, 800);
+    return { ok: !!restarted };
+  });
+
   ipcMain.handle('open-in-editor', async (_e, p) => {
     const { spawn } = require('child_process');
     const cands = [
@@ -371,6 +501,7 @@ function registerIpc() {
 
   ipcMain.handle('reload-player', async () => {
     if (!current) return false;
+    clearRuntimeError();
     const url = server.playerUrl + '?t=' + Date.now();
     await playerView.webContents.loadURL(url);
     sendToShell('profiler-reset');   // 页面重载后运行信息面板已重置，按钮状态跟着复位
@@ -421,6 +552,7 @@ function registerIpc() {
     sendToShell('auth-changed', auth.state());
     // 已登录后用户信息换了：有正在播放的作品就重新载入，让标题栏/头像立刻生效
     if (current) {
+      clearRuntimeError();
       try { await playerView.webContents.loadURL(server.playerUrl + '?t=' + Date.now()); } catch (_) {}
       sendToShell('profiler-reset');
     }
@@ -434,6 +566,7 @@ function registerIpc() {
     const st = auth.state();
     sendToShell('auth-changed', st);
     if (current) {
+      clearRuntimeError();
       playerView.webContents.loadURL(server.playerUrl + '?t=' + Date.now()).catch(() => {});
       sendToShell('profiler-reset');
     }
@@ -497,6 +630,8 @@ app.whenReady().then(async () => {
   nativeTheme.themeSource = 'dark';
   Menu.setApplicationMenu(null);
   server = new PlayerServer(PLAYER_DIR);
+  server.sfDir = path.join(app.getPath('userData'), 'soundfont');
+  server.isOnline = isOnline;
   await server.start();
   auth = new Auth();
   auth.load();

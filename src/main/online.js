@@ -221,26 +221,28 @@ class OnlineWorks {
   }
 
   /**
-   * 造型离线化：把 CDN 造型图内联成 data URI，只做一次。
-   * 做完之后云端作品和本地 .bcm4 完全等价 —— 启动不用等 155 张图、不依赖 CDN。
+   * 离线化：造型图内联成 data URI、音频落到本地缓存并改成本地地址，只做一次。
+   * 做完之后云端作品和本地 .bcm4 完全等价 —— 启动不用等 155 张图、不依赖 CDN，断网也能播。
    */
   async localize(id, meta, send) {
-    if (meta && meta.stylesLocal) return meta;
-    // 断网时别去抓那 155 张造型图：每张都要等超时，看着像卡死
+    if (meta && meta.stylesLocal && meta.audioLocal) return meta;
+    // 断网时别去抓那 155 张造型图/音频：每张都要等超时，看着像卡死
     if (!isOnline()) return meta || null;
     const file = this.filePath(id);
     send({ phase: 'localize', id, loaded: 0, total: 0 });
-    let r = { changed: false, ok: 0, fail: 0, total: 0 };
+    let r = { changed: false, ok: 0, fail: 0, total: 0, styleTotal: 0, styleOk: 0, styleFail: 0, audioTotal: 0, audioOk: 0, audioFail: 0 };
     try {
       r = await assets.localizeProjectFile(file, (done, total) => {
         if (done === total || done % 20 === 0) send({ phase: 'localize', id, loaded: done, total });
       });
     } catch (_) {}
-    // 一张都没下成功就别标记，下次打开再试
+    // 一条都没下成功就都没写盘、也不标记，下次打开再试
     const next = {
       ...(meta || {}),
-      stylesLocal: r.changed || (r.total > 0 && r.ok > 0),
-      stylesFail: r.fail || 0,
+      stylesLocal: r.changed ? (r.styleTotal === 0 || r.styleOk > 0) : !!(meta && meta.stylesLocal),
+      stylesFail: r.styleFail || 0,
+      audioLocal: r.changed ? (r.audioTotal === 0 || r.audioOk > 0) : !!(meta && meta.audioLocal),
+      audioFail: r.audioFail || 0,
     };
     try {
       if (fs.existsSync(file)) next.size = fs.statSync(file).size;

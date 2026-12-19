@@ -67,7 +67,7 @@ function main() {
   fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
 
   // 补丁备份（*.bak / *.orig / *.rt_orig / *.num_orig）与探针数据不进发行包
-  const skipJunk = (_s, name) => !/\.(bak|orig|num_orig|rt_orig)$/.test(name) && name !== '_k4probe.json';
+  const skipJunk = (_s, name) => !/\.(bak|orig|num_orig|rt_orig|loader_orig|widget_orig)$/.test(name) && name !== '_k4probe.json';
   copyDir(path.join(ROOT, 'src'), path.join(appDir, 'src'), skipJunk);
   copyDir(path.join(ROOT, 'assets'), path.join(appDir, 'assets'));
 

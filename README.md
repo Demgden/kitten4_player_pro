@@ -121,6 +121,36 @@ npm start          # 或 npm run dev，带开发者工具
 密码不保存。本地只留一个登录令牌，存在 `%APPDATA%\kitten4-player\account.json`，点「退出」即删。
 不登录也能玩，只是云数据按本地模拟跑。
 
+### 命令行 / 终端里控制
+
+`tools/play.js` 把作品跑起来，全程在终端读数据，不用盯画面：
+
+```bash
+node tools/play.js 340256420                    # 作品号：自动下载到 _tmp/k4p_cache/ 再播
+node tools/play.js examples/预瞄.bcm4 --seconds=5
+node tools/play.js 340256420 --click=265,377 --hash=185,355,110,45
+node tools/play.js 340256420 --var=pcKeyHeld --eval="document.title"
+node tools/play.js 340256420 --shot=_tmp/a.png --keep
+```
+
+输出示例（`340256420` 实测）：
+
+```
+文件      340256420.bcm4  38.1 MB
+打开      1.1s 到页面 / 9.0s 开跑，110 个解释器
+帧率      1 fps   脚本 731.8 ms/帧   积木 1732.2k 块/帧
+概况      41 角色 · 110 解释器 · 切片 7.0× · 空转 19.8 ms
+  角色    386  708.0 ms/帧  96.7%
+画面哈希  f39d26792346 → cb372282d95b  有变化
+```
+
+- `--click=x,y` 用**作品坐标**（960×720 那套），工具自己换算到窗口坐标
+- `--hash=x,y,w,h` 取该区域的画面哈希：点击前后一样就是没反应，不用截图看
+- `--var=名字,名字` 读全局变量（点击前后各读一次），`--eval=` 直接跑表达式
+- 内部走 CDP（`--remote-debugging-port`），窗口只在你加了 `--keep` 时留着
+- 拼着的官方打包版播放器开着时也能用：工具给每次运行单独的 `--user-data-dir`，
+  不会被单实例锁挡住（手动 `npm start` 遇到「双击没反应、进程秒退」就是这个原因）
+
 ---
 
 ## 它为什么比官方页面快

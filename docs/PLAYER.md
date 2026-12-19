@@ -247,6 +247,26 @@ return function optifun(X) {var DB=X.DB,DA=X.DA,BC=X.BC,BA=X.BA;switch (DB[0]) {
 
 ---
 
+### 阶段 3d：舞台数据控件同步（`patch_widget.js`）
+
+数值浮点长尾会让「引擎与调度」暴涨——不是脚本慢，而是每帧 `after_update` 时把变量/列表更新
+同步到舞台数据控件（监视器）的开销被放大：
+
+- `set_variable` 每次赋值都发 `variable_update`（不判断值变没变），`list_update` 同理，帧末由
+  `after_update` 处理器 flush 事件缓冲；播放器订阅者 `update_variables/update_lists` 对每个
+  id 调 `draggable_container.get_variable(id).set_value(v)` / `get_list(id).update_values(arr)`，
+  **不看控件是否可见**。florr 实测有 144 个变量控件（仅 8 个可见）+ 143 个列表控件（0 个可见），
+  每帧约 46 个变量、27 个列表被同步。
+- `VariableWidget.set_value` 里 `this.value.text === v` 拿字符串和数字比较恒为 false；真正决定
+  重绘的是 PIXI Text 的字符串：整数短、经常同值时跳过；去掉四舍五入后 `-800.000000000002`
+  这类长尾每帧都变 → 每帧重画文字纹理且字符串长数倍（微基准：100 次 set_value，整数 2.9 ms，
+  长尾小数 16.2 ms，**5.6×**；宽度变化还会 `repaint()` 整个控件）。
+- 改 4 处（全在播放器侧）：隐藏变量/列表控件只记 `__k4pPend` 不更新；控件基类 `set_visible`
+  变可见时补刷 pending；`set_value` 先按 `String(v)` 比较。实测 florr「引擎与调度」
+  2.3~3.0 ms（~30%）→ **0.5~0.7 ms（6~9%）**；A/B：给数字都加 `1e-13` 尾巴会明显反弹，还原即降回。
+- **顺序**：`patch_widget.js` 的 `.widget_orig` 备份的是它 apply 前状态；`patch_num/rt/df/loader`
+  的 restore 会把它盖掉，之后按 `num → rt → df → loader → widget` 重 apply 即可。
+
 ## 阶段 4：在线作品
 
 官方有个匿名可用的接口：
@@ -268,6 +288,17 @@ PICKCAT 链接要先多解析一步：`GET pickcat.dao3.fun/api/v1/works/<uuid>`
 **断网优先**：`net.isOnline()` 为 false 时直接走缓存，不发任何请求（否则每个请求都要等连接超时才报错，
 体感是卡死）；造型离线化也会跳过。信息接口超时 8s（原来 20s），失败后同样退回上次的副本。
 `K4P_OFFLINE=1` 可手动模拟断网。
+
+**离线化**（`assets.js`，首次在线打开时做一次，`meta` 记 `stylesLocal` / `audioLocal`）：
+
+- 造型图（`theatre.styles[].url`）：下载后内联成 data URI，整个作品 JSON 不依赖 CDN；
+- 音频（`audio[].url`）：原文件按 url 的 sha1 落盘 `userData/audio/`，url 改成本地相对地址
+  `/k4p/media/<sha1>`（`server.js` 同源回源）。不内联进 JSON（几 MB 一首，JSON 会爆），
+  离线时 `Ot(url)` 的 XHR 走本机，一样能转成 data URL 给 AudioPlayer；
+- MIDI 音色库（`kn-cdn /kitten/midi/*`，7 种乐器 × 22 音 + obb）：`main.js` 的
+  `webRequest.onBeforeRequest` 重定向到 `server.js` 的 `/k4p/sf?u=...` 缓存代理，
+  拉过一次后落盘 `userData/soundfont/`，下次断网也能初始化 MIDI。
+  另外 `init_midi_module` 失败不再阻断加载（只是没有 MIDI 支持），避免「打开作品失败」。
 
 ---
 
@@ -363,6 +394,48 @@ work_id && is_login && 作品声明了云变量 && auth_type
 
 ---
 
+## 运行时错误：停在报错画面 + 独立定位窗口
+
+运行中抛运行时错误（典型：`lists_get_value_bad_index`，列表项越界 / 列表指针溢出）时，
+不再只弹一条「作品积木还有点小问题」并自动重置成黑屏等待按播放，而是：
+
+1. **冻结在报错那一刻**：`mt()` 补丁里 `cancelAnimationFrame(H)` + `rt = z.should_stop`，
+   不调用 `ct()` / 不发 `set_run_error` / 不弹旧的 toast；同时 `AudioPlayer.stop_all_audio()` +
+   MIDI `midiStop("all")` 静音。渲染循环不再 `G.update()`，所以 `RuntimeManager` 的
+   `just_stopped` 不会走到 `clear()` + `runtime_manager.stop`，舞台画面原样保留。
+2. **独立错误窗口**（不是播放器页面内的浮层）：
+   - 播放器页面侧 `src/player/errbridge.js`（`/k4p/errbridge.js`，`page.html` 在 bundle 之前引入）
+     定义 `window.__k4pShowRuntimeError(event)`：把错误事件整理成可跨进程传递的纯数据
+     （`annotation.client_annotation` 的 `id` / `messages.index`、`block_id` / `block_type` /
+     `entity_id`、`annotation.stack` 每帧 `proc_id`、`block_id`、`source_map_rbid`），经
+     `src/player/preload.js` 暴露的 `k4pErr.report()` → IPC `k4p-runtime-error` 发给主进程；
+     页面内不再插入任何浮层节点；
+   - 主进程 `main.js` 用 `BrowserWindow` 新建「作品运行出错了 — Kitten4 播放器」窗口
+     （`parent: win`，900×720 可缩放），加载本地服务 `/k4p/errview`（`src/player/errview.html`
+     + `/k4p/errview.js`），预加载 `src/player/errpreload.js` 暴露 `k4pErrView.init/restart/onUpdate`；
+     已有错误窗口时再次报错直接 `k4p-err-update` 刷新同一个窗口，不重复开窗；
+   - `errview.js` 仍按原逻辑还原：**角色/场景 → 脚本（帽子积木）→ 函数 →（嵌套函数逐层）→
+     出错积木**，并展示列表项越界的中文说明（含运行时实际项数 `messages.index`）；
+   - **项数输入（INDEX）的积木结构**用缩进树展示（`math_arithmetic` → `A: 0 math_number`、
+     `B: 变量[abcd] variables_get`），其它块参数（VAR/VALUE）也逐棵树列出；
+     中文模板移植自 `tools4k4/tools/bcm4_read.py`，未知积木走 `type(k=v, ...)` 兜底；
+   - 作品 JSON 由错误窗口同源 `fetch(payload.projectUrl)`（即 `/new/<token>`）取得，
+     不再依赖播放器页面先保存原生 `fetch`；独立窗口模式下去掉半透明遮罩，内容铺满整个窗口。
+3. **手动「重新开始」才重置**：窗口按钮经 `k4pErrView.restart()` → 主进程 `executeJavaScript`
+   调播放器页面的 `window.__k4pErrRestart()`（补丁闭包里定义）：
+   `set_run_error(false)` → `ct()` → `G.update()` 冲刷 `just_stopped`（触发 `pt()` 清舞台/状态）→
+   发 `RESET` → `Lt()`（与封面播放键同一个启动入口）。确定性错误重新开始后会再次触发弹窗
+   （主进程刷新同一个错误窗口）；若重启后 800ms 内没有再进入报错冻结（`window.__k4pErrFrozen`
+   为假），主进程自动关闭错误窗口。直接关掉错误窗口不重置作品（画面保持冻结），可用主窗口
+   工具栏「重新开始」/ Ctrl+R 重置（同时关闭错误窗口）。
+
+测试：`_tmp/test_err.bcm4`（由 `examples/新的作品.bcm4` 改出，`函数1` 里直接读列表 `adf` 第 `(0 + abcd)` 项）。
+验证点：错误内容显示在独立 `/k4p/errview` 窗口且播放器页面无浮层节点；窗口路径/标题/项数结构正确；
+冻结时 `run_state=1`、`RuntimeManager` stopped 且未清场；点「重新开始」后再次报错刷新同一窗口，
+重启成功路径错误窗口自动关闭；正常作品（`examples/预瞄.bcm4`）不会打开错误窗口。
+
+---
+
 ## 性能数据
 
 florr（335327306，7.6 MB，15 个实体），12 秒采样：
@@ -387,14 +460,20 @@ florr（335327306，7.6 MB，15 个实体），12 秒采样：
 src/
   main/
     main.js      窗口、WebContentsView 布局、IPC、文件关联、最近打开
-    server.js    本地 HTTP 服务；normalizeProject() 做工作区→运行时格式转换
-    online.js    作品号解析、官方接口、缓存与断网降级
+    server.js    本地 HTTP 服务；normalizeProject() 做工作区→运行时格式转换；
+                 /k4p/media（离线化音频）、/k4p/sf（MIDI 音色库缓存代理）
+    online.js    作品号解析、官方接口、缓存与断网降级；在线作品落盘后离线化
+    assets.js    造型图内联为 data URI、音频下载到 userData/audio 并改写 url
     auth.js      账号登录、令牌持久化、cookie / Authorization 注入
   player/
     page.html    播放器宿主页（遮罩、自动点播放、隐藏登录条）
     compile.js   页面侧预编译器 + OptiCompiler 代码生成补丁
     cloud.js     注入 work_id，让云数据从模拟切到真实 socket
     profiler.js  运行信息面板（按需给 run_mgr.update / _step 计时，按角色归并）
+    errbridge.js 运行时错误上报桥（播放器页内整理错误事件 → 主进程开独立错误窗口）
+    errview.html 运行时错误窗口页面（独立 BrowserWindow 加载 /k4p/errview）
+    errpreload.js 错误窗口预加载（k4pErrView.init / restart / onUpdate）
+    errview.js   运行时错误窗口内容（角色→脚本/函数→积木定位 + 项数输入积木结构，重新开始按钮）
     build/       官方 player_v2 全套构建产物（已打补丁）
   shell/         自绘标题栏 + 欢迎页 + 登录弹窗
 tools/
@@ -402,6 +481,9 @@ tools/
   patch_num.js       数值层改全原生，restore 可还原
   patch_rt.js        解释器热路径 8 处
   patch_df.js        常用积木域函数 4 项（整数快路径 / 下标赋值 / 免拼属性名）
+  patch_widget.js    舞台变量/列表控件同步优化（隐藏跳过 + 显示补刷 + 字符串先比）
+  patch_loader.js    加载阶段 4 处：运行时错误冻结+独立定位窗口（手动重新开始才重置）/ provider 列表
+                     legacy / 造型加载进度计数 / MIDI 音色库初始化失败不再阻断加载
   patch_decimal.js   decimal 分派实验（count / stat / native / hybrid / int）
   bench.js           CPU 采样剖面 + 帧率
   probe.js           CDP 调试（执行 / 注入 / 截图 / 控制台捕获）
@@ -430,6 +512,24 @@ _bench/              profile / 截图 / 基准产物
 
 ---
 
+## 启动开关（和编辑器副本同步的一组）
+
+`src/main/main.js` 顶部、`app.whenReady()` 之前：
+
+```js
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+```
+
+窗口失焦 / 被遮挡 / 最小化时，Chromium 默认把渲染进程降级、定时器压到 1 秒一次，作品里的计时器、
+等待积木会跟着变慢；后两个让老显卡也走 GPU 光栅。`playerView` 本来就有
+`backgroundThrottling: false`，这里补的是**全局**（含外壳窗口）并关掉定时器节流。
+入参：`app.commandLine.appendSwitch` 必须在 ready 前调用。
+
+---
+
 ## 踩过的坑
 
 - **仓库不含 `.bak` / `.orig` / `.num_orig` 备份**（`.gitignore` 排除了），
@@ -446,6 +546,7 @@ _bench/              profile / 截图 / 基准产物
 - `lists_get_value` 的下标是 1-based，传 0 会抛 `lists_get_value_bad_index`（jelly car 就栽在这，属于作品自身问题）
 - **改域函数前先看 `list[i].length`**：同名实现有三套，播放器跑的是 3 参数那套（provider）。改主表（4 参数）等于改死代码，页面里一点变化都不会有
 - **`patch_df.js` 必须在 `patch_num.js` / `patch_rt.js` 之后 apply**：`.df_orig` 存的是 apply 前状态，`restore` 会把它整个盖回去
+- **`patch_widget.js` 必须最后 apply**（`num → rt → df → loader → widget`）；任何前序补丁的 `restore` 都会把它盖掉，需重新 apply
 - **`patch_num.js` 没有 `status` 命令**，任何非 `restore` 的参数都会从 `.num_orig` 重建整个 bundle——会把 `patch_rt` / `patch_df` 的改动一起冲掉。查状态就 `node tools/patch_df.js` / `node tools/patch_rt.js`，别对 `patch_num.js` 传参数。被冲掉后按 `rt apply` → `df apply` 顺序补回即可（两个脚本都幂等）
 
 ---

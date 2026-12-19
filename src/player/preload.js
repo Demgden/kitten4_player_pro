@@ -1,11 +1,16 @@
 'use strict';
 /**
  * 播放器视图的预加载脚本。
- * 官方播放器页面本身不认识桌面壳，这里只做两件事：
+ * 官方播放器页面本身不认识桌面壳，这里只做三件事：
  *  1. 播放中把作品文件拖进窗口，可以换作品
  *  2. 播放中也能用 F11 / Ctrl+O
+ *  3. 提供运行时错误上报桥（页面侧 errbridge.js 整理好纯数据 → 主进程新建错误定位窗口）
  */
-const { ipcRenderer, webUtils } = require('electron');
+const { ipcRenderer, webUtils, contextBridge } = require('electron');
+
+contextBridge.exposeInMainWorld('k4pErr', {
+  report: (payload) => ipcRenderer.send('k4p-runtime-error', payload),
+});
 
 window.addEventListener(
   'dragover',

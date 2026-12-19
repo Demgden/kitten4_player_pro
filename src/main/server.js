@@ -10,6 +10,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const assets = require('./assets');
 
 // 官方云数据（云变量 / 排行榜）服务地址，取自 player.codemao.cn/new/client_config.json
 const OFFICIAL_CLOUD_API = 'https://socketcv.codemao.cn';
@@ -40,6 +41,8 @@ class PlayerServer {
     this.allowCdnFallback = false;
     this.user = null;    // 登录用户（官方 /web/users/details 的返回体）
     this.workId = '';    // 在线作品号：播放器靠它跑「云数据」相关积木
+    this.sfDir = null;   // MIDI 音色库缓存目录（main.js 注入）
+    this.isOnline = null;// 网络状态判定（main.js 注入）
   }
 
   get origin() {
@@ -130,6 +133,89 @@ class PlayerServer {
       return this.fallback(url, cors, res);
     }
 
+    // 离线化的音频（作品 audio[].url 被改成本地地址，见 assets.js）
+    // key 是原始 CDN url 的 sha1，文件存在 userData/audio/<key>
+    if (url.startsWith('/k4p/media/')) {
+      const info = assets.cachedAudio(url.slice('/k4p/media/'.length));
+      if (!info) {
+        res.writeHead(404, { ...cors, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('not found');
+      }
+      res.writeHead(200, {
+        ...cors,
+        'Content-Type': info.mime,
+        'Content-Length': info.size,
+        'Cache-Control': 'no-store',
+      });
+      if (req.method === 'HEAD') return res.end();
+      const stream = fs.createReadStream(info.file);
+      stream.on('error', () => { try { res.destroy(); } catch (_) {} });
+      return stream.pipe(res);
+    }
+
+    // MIDI 音色库缓存代理（main.js 把 kn-cdn 的 /kitten/midi/* 请求重定向到这里）
+    // 官方播放器加载含 MIDI 音乐的作品时，必须先把音色 mp3 全部拿到手（Promise.all），
+    // 任何一张拉取失败整个作品就「打开作品失败」。这里下载一次后落盘，之后离线也能用。
+    if (url === '/k4p/sf') {
+      let target = '';
+      try { target = String(new URL(req.url, 'http://x').searchParams.get('u') || ''); } catch (_) {}
+      if (!this.sfDir || !/^https:\/\/kn-cdn\.codemao\.cn\/kitten\/midi\/[\w./%+-]+$/.test(target)) {
+        res.writeHead(400, { ...cors, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('bad url');
+      }
+      const key = crypto.createHash('sha1').update(target).digest('hex');
+      const bin = path.join(this.sfDir, key);
+      const ctf = path.join(this.sfDir, key + '.ct');
+      let cached = null;
+      try {
+        cached = fs.readFileSync(bin);
+      } catch (_) {}
+      if (cached) {
+        let mime = 'audio/mpeg';
+        try { mime = fs.readFileSync(ctf, 'utf8').trim() || mime; } catch (_) {}
+        res.writeHead(200, { ...cors, 'Content-Type': mime, 'Content-Length': cached.length, 'Cache-Control': 'no-store' });
+        return res.end(cached);
+      }
+      if (this.isOnline && !this.isOnline()) {
+        res.writeHead(503, { ...cors, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('offline');
+      }
+      const dir = this.sfDir;
+      let done = false;
+      const reply = (code, mime, body) => {
+        if (done) return;
+        done = true;
+        try {
+          res.writeHead(code, { ...cors, 'Content-Type': mime });
+          res.end(body);
+        } catch (_) {}
+      };
+      const g = require('https').get(target, { headers: { 'User-Agent': 'Mozilla/5.0 Kitten4Player' }, timeout: 8000 }, (r) => {
+        if (r.statusCode !== 200) { r.resume(); return reply(502, 'text/plain', 'upstream ' + r.statusCode); }
+        const chunks = [];
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => {
+          if (done) return;
+          const buf = Buffer.concat(chunks);
+          const mime = String(r.headers['content-type'] || 'audio/mpeg').split(';')[0] || 'audio/mpeg';
+          try {
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(bin, buf);
+            fs.writeFileSync(ctf, mime);
+          } catch (_) {}
+          done = true;
+          try {
+            res.writeHead(200, { ...cors, 'Content-Type': mime, 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+            res.end(buf);
+          } catch (_) {}
+        });
+        r.on('error', () => reply(502, 'text/plain', 'upstream error'));
+      });
+      g.on('error', () => reply(502, 'text/plain', 'net error'));
+      g.on('timeout', () => { try { g.destroy(); } catch (_) {} reply(504, 'text/plain', 'timeout'); });
+      return;
+    }
+
     // 本地作品预编译器（页面侧，见 src/player/compile.js）
     if (url === '/k4p/compile.js') {
       const file = path.join(this.playerDir, 'compile.js');
@@ -143,6 +229,36 @@ class PlayerServer {
     // 云数据身份注入（页面侧，见 src/player/cloud.js）
     if (url === '/k4p/cloud.js') {
       const file = path.join(this.playerDir, 'cloud.js');
+      if (ff(file)) {
+        return this.sendFile(res, file, cors, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      }
+      res.writeHead(404, { ...cors, 'Content-Type': 'application/javascript' });
+      return res.end('// missing');
+    }
+
+    // 运行时错误窗口（独立 BrowserWindow 加载的页面，见 src/player/errview.html）
+    if (url === '/k4p/errview') {
+      const file = path.join(this.playerDir, 'errview.html');
+      if (ff(file)) {
+        return this.sendFile(res, file, cors);
+      }
+      res.writeHead(404, { ...cors, 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('not found');
+    }
+
+    // 运行时错误窗口脚本（页面侧，见 src/player/errview.js）
+    if (url === '/k4p/errview.js') {
+      const file = path.join(this.playerDir, 'errview.js');
+      if (ff(file)) {
+        return this.sendFile(res, file, cors, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      }
+      res.writeHead(404, { ...cors, 'Content-Type': 'application/javascript' });
+      return res.end('// missing');
+    }
+
+    // 运行时错误上报桥（播放器页面侧，见 src/player/errbridge.js）
+    if (url === '/k4p/errbridge.js') {
+      const file = path.join(this.playerDir, 'errbridge.js');
       if (ff(file)) {
         return this.sendFile(res, file, cors, { 'Content-Type': 'application/javascript; charset=utf-8' });
       }
